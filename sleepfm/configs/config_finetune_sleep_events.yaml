@@ -6,31 +6,30 @@ model_params:
   num_classes: 5
   pooling_head: 4
   dropout: 0.3
-  max_seq_length: 8196
+  max_seq_length: 8196 # gives us how many embedding time steps per subject the model sees; longer nights are truncated, shorter ones are padded. 
 
 max_channels: 4
-context: -1
+context: 60 # -1 for the full night, >0: sliding window size in timesteps
 seed: 42
 model: 'SleepEventLSTMClassifier'
-dataset: 'mesa'
+dataset: 'dataset_sleepfm_sphyncs'
 batch_size: 16
 epochs: 2
 lr: 0.001
 num_workers: 8
 
 # make sure to change this path to your local paths. Also, look at README.md for what labels_path should contain
-data_path: '/scratch/users/rthapa84/psg_fm/data/data_new_128/'
-model_path: '../checkpoints/SetTransformer/leave_one_out_128_patch_size_3840'
-split_path: '../configs/dataset_split.json'
-labels_path: '/oak/stanford/groups/jamesz/rthapa84/psg_fm/10_14_28/annotations/sleep_stages'
-save_iter: 1000
-eval_iter: 1000
+split_path: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/data/dataset_sleepfm_sphyncs/dataset_split.json'
+labels_path: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/data/dataset_sleepfm_sphyncs/'
+checkpoint_dir: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/sleepfm/checkpoints/model_sleep_staging_iSPHYNCS/'
+save_iter: 100
+eval_iter: 100
 log_interval: 10
 accumulation_steps: 16
 use_wandb: false
 
-# dataloader configs
-max_files: 100
+# dataloader configs, remove max files for full dataset
+max_files: -1
 sampling_freq: 128
 
 channel_like: ["BAS", "RESP", "EKG", "EMG"]

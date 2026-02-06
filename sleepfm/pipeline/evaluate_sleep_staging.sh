@@ -1,7 +1,7 @@
 #!/bin/bash
 
-model_path="../checkpoints/SetTransformer/leave_one_out_128_patch_size_3840/SleepEventLSTMClassifier_mesa_sleep_stages_BAS_RESP_EKG_EMG"
-dataset="mesa"
+model_path="/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/sleepfm/checkpoints/model_sleep_staging_iSPHYNCS/SleepEventLSTMClassifier_BAS_RESP_EKG_EMG_20260204_072816"
+dataset="dataset_sleepfm_sphyncs"
 split="test"
 
 python evaluate_sleep_staging.py \

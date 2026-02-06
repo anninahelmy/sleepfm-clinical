@@ -10,7 +10,7 @@ import multiprocessing
 import time
 import sys
 sys.path.append("../")
-from utils import load_data, save_data
+from sleepfm.utils import load_data, save_data
 import pandas as pd
 import json
 from loguru import logger
@@ -40,6 +40,9 @@ def index_file_helper(args):
             for modality, channels in modality_to_channels.items():
                 if len(channels) == 0:
                     flag = False
+                    print(f"Skipping file {file_path} due to missing modality {modality}")
+                    print("Available channels:", list(hf.keys()))
+
                     break
             if flag:
                 num_samples = hf[dset_name].shape[0]
@@ -58,6 +61,27 @@ def index_files(hdf5_paths, channel_like, samples_per_chunk, num_workers, channe
 
 
 class SetTransformerDataset(Dataset):
+    """
+    PyTorch Dataset for loading fixed-length, multi-modal signal chunks from HDF5 files.
+
+    The dataset indexes multiple HDF5 files and extracts time-aligned signal segments
+    across configured modality types (e.g., BAS, RESP, EKG, EMG). Each sample corresponds
+    to a contiguous chunk of data with a fixed duration and sampling frequency.
+
+    Key features:
+    - Supports multiple modalities and arbitrary channel groupings.
+    - Builds an index mapping (file, channel set, chunk start) for random access.
+    - Optionally shuffles files for pretraining and limits dataset size.
+    - Returns per-modality tensors shaped (num_channels, samples_per_chunk).
+
+    __getitem__ returns:
+        - target: list of torch.FloatTensor, one per modality
+        - file_path: source HDF5 file path
+        - dset_names: channel names used for the sample
+        - chunk_start: starting sample index within the file
+        - modalities_length: configured channel counts per modality
+
+    """
     def __init__(self, 
                  config,
                  channel_groups,
@@ -70,12 +94,11 @@ class SetTransformerDataset(Dataset):
         for modality_type in config["modality_types"]:
             channel_like += channel_groups[modality_type]
         channel_like = set(channel_like)
-
         if len(hdf5_paths) == 0:
             data_path = config["data_path"]
             hdf5_paths = load_data(config["split_path"])[split]
             hdf5_paths = [os.path.join(data_path, path) for path in hdf5_paths]
-
+    
         if split in ["pretrain"]:
             random.shuffle(hdf5_paths)
 
@@ -87,24 +110,35 @@ class SetTransformerDataset(Dataset):
         if split == "validation":
             self.hdf5_paths = self.hdf5_paths[:config["val_size"]]
         
+        logger.info(f"Unique subject_ids in hdf5_paths: {len(set(os.path.basename(p).split('/')[-1].split('-raw.hdf5')[0] for p in hdf5_paths))}")
+
+        ## Calculate samples per chunk; duration is in minutes
+        ## essentially sampling duration = 5minutes * 60 seconds * sampling frequency == number of timepoints per chunk
         self.samples_per_chunk = config["sampling_duration"] * 60 * config["sampling_freq"]  
         
         # Use multiprocessing to index files in parallel
         self.index_map = index_files(self.hdf5_paths, channel_like, self.samples_per_chunk, config["num_workers"], channel_groups=self.channel_groups, modality_types=config["modality_types"])
-
+        #self.index_map = self.index_files_debug(hdf5_paths=self.hdf5_paths, channel_like=channel_like, samples_per_chunk=self.samples_per_chunk, channel_groups=self.channel_groups, modality_types=config["modality_types"], limit=5)
         # random.shuffle(self.hdf5_paths)
-        # self.index_map = sorted(self.index_map, key=lambda x: (x[1], x[2]))
+        self.index_map = sorted(self.index_map, key=lambda x: (x[1], x[2]))
         self.total_len = len(self.index_map)
         self.modalities_length = []
         for modality_type in self.config["modality_types"]:
             self.modalities_length.append(self.config[f'{modality_type}_CHANNELS'])
+
+    def index_files_debug(self, hdf5_paths, channel_like, samples_per_chunk, channel_groups, modality_types, limit=5):
+        all_maps = []
+        for path in tqdm(hdf5_paths[:limit], desc="Debug indexing"):
+            res = index_file_helper((path, channel_like, samples_per_chunk, channel_groups, modality_types))
+            print(path, "=> chunks:", len(res))
+            all_maps.extend(res)
+        return all_maps
 
     def __len__(self):
         return self.total_len
 
     def __getitem__(self, idx):
         file_path, dset_names, chunk_start = self.index_map[idx]
-
         modality_to_channels = {modality_type: [] for modality_type in self.config["modality_types"]}
         for dset_name in dset_names:
             if dset_name in self.channel_groups["BAS"]:
@@ -145,6 +179,7 @@ def collate_fn(batch):
     
     # Iterate over each modality
     for modality_index in range(num_modalities):
+        ## need to find the maximal channels in this modality across the batch
         max_channels = max(data[modality_index].shape[0] for data in batch)
         
         for data in batch:
@@ -152,15 +187,20 @@ def collate_fn(batch):
             channels, length = modality_data.shape
             pad_channels = max_channels - channels
             
+            # time missing mask: 1 where NAN 
+            time_mask = torch.isnan(modality_data) # shape (channels, length)
+            # fill nans with zeros
+            modality_data = torch.nan_to_num(modality_data, nan=0.0) # mask tells model here which zeros are fake 
+
             # Create mask: 0 for real values, 1 for padded values
-            mask = torch.cat((torch.zeros(channels), torch.ones(pad_channels)), dim=0)
-            mask_list[modality_index].append(mask)
+            mask = torch.cat((torch.zeros(channels), torch.ones(pad_channels)), dim=0) # shape (max_channels,)
+            mask_list[modality_index].append(mask) # channel padding mask 
             
-            # Pad the channel dimension
+            # Pad the channel dimension -> pad missing channels with zeros
             pad_channel_tensor = torch.zeros((pad_channels, length))
-            modality_data = torch.cat((modality_data, pad_channel_tensor), dim=0)
+            modality_data = torch.cat((modality_data, pad_channel_tensor), dim=0) # shape (max_channels, length)
             
-            padded_batch_list[modality_index].append(modality_data)
+            padded_batch_list[modality_index].append(modality_data) # padded data
         
         # Stack the padded data and masks for the current modality
         padded_batch_list[modality_index] = torch.stack(padded_batch_list[modality_index])
@@ -201,11 +241,12 @@ class SleepEventClassificationDataset(Dataset):
         hdf5_paths = [f for f in hdf5_paths if os.path.exists(f)]
         hdf5_paths = [f for f in hdf5_paths if f.split("/")[-1].split(".")[0] in study_ids]
 
+        ## keep only hdf5 files that have corresponding label files
         hdf5_paths_ids = set([os.path.basename(hdf5_path).split(".")[0] for hdf5_path in hdf5_paths])
 
         hdf5_paths_new = []
         for dataset_name in dataset:
-            hdf5_paths_new += glob.glob(os.path.join(config["model_path"], dataset_name, "**", "*.hdf5"), recursive=True)
+            hdf5_paths_new += glob.glob(os.path.join(config["embedding_dir"], dataset_name, "**", "*.hdf5"), recursive=True)
         
         hdf5_paths_new = [item for item in hdf5_paths_new if os.path.basename(item).split(".")[0] in hdf5_paths_ids]
         hdf5_paths = hdf5_paths_new
@@ -220,9 +261,11 @@ class SleepEventClassificationDataset(Dataset):
             os.path.basename(item).split(".")[0]: item for item in label_files
         }
 
+        ## if the context is -1 we load the entire night for a patient in one sample
         if self.context == -1:
             self.index_map = [(path, labels_dict[path.split("/")[-1].split(".")[0]], -1) for path in hdf5_paths]
         else:
+            ## if the context is positive integer we load chunks of that length (so we create a sliding window appraoch)
             self.index_map = []
             loop = tqdm(hdf5_paths[:], total=len(hdf5_paths), desc=f"Indexing {split} data")
             for hdf5_file_path in loop:
@@ -230,8 +273,10 @@ class SleepEventClassificationDataset(Dataset):
                 with h5py.File(hdf5_file_path, "r") as file:
                     dataset_names = list(file.keys())[:]
                     dataset_name = dataset_names[0]
-                    dataset_length = file[dataset_name].shape[0]
-                    for i in range(0, dataset_length, self.context):
+                    embed_length = file[dataset_name].shape[0]
+                    labels_len = len(pd.read_csv(labels_dict[file_prefix]))
+                    usable_len = min(embed_length, labels_len)
+                    for i in range(0, usable_len, self.context):
                         self.index_map.append((hdf5_file_path, labels_dict[file_prefix], i))           
             
         logger.info(f"Number of files in {split} set: {len(hdf5_paths)}")
@@ -260,6 +305,9 @@ class SleepEventClassificationDataset(Dataset):
             dset_names = list(hf.keys())[:]
             if self.context != -1:
                 y_data = y_data[start_index:start_index+self.context]
+
+                if len(y_data) == 0:
+                    print("EMPTY LABEL WINDOW", hdf5_path, "start_index", start_index, "labels_len", len(labels_df))
             for dataset_name in dset_names:
                 if dataset_name in self.channel_like:
                     if self.context == -1:
@@ -290,12 +338,13 @@ def sleep_event_finetune_full_collate_fn(batch):
 
     num_channels = max(max_channels_list)
 
-    max_seq_len_temp = max([item.size(1) for item in x_data])
+    ## max sequence length decides how long the batch tensors are allowed to be 
+    max_seq_len_temp = max([item.size(1) for item in x_data]) ## longest in batch
     # Determine the max sequence length for padding
     if max_seq_len_list[0] is None:
         max_seq_len = max_seq_len_temp
     else:
-        max_seq_len = min(max_seq_len_temp, max_seq_len_list[0])
+        max_seq_len = min(max_seq_len_temp, max_seq_len_list[0]) ## cap by config 
 
     padded_x_data = []
     padded_y_data = []
@@ -399,21 +448,22 @@ class DiagnosisFinetuneFullCOXPHDataset(Dataset):
     
         hdf5_paths = load_data(config["split_path"])[split]
         study_ids = set(is_event_df.index)
-
-        # hdf5_paths = [f for f in hdf5_paths if os.path.exists(f)]
-        # hdf5_paths = [f for f in hdf5_paths if f.split("/")[-1].split(".")[0] in study_ids]
-
-        # hdf5_paths = [os.path.join(config["model_path"], config["dataset"], item.split("/")[-1]) for item in hdf5_paths]
-        # hdf5_paths = [f for f in hdf5_paths if os.path.exists(f)]
+        hdf5_paths = load_data(config["split_path"])[split]
+        hdf5_paths = [os.path.join(data_path, path) for path in hdf5_paths]
 
         hdf5_paths = [f for f in hdf5_paths if os.path.exists(f)]
-        hdf5_paths = [f for f in hdf5_paths if os.path.basename(f).split(".")[0] in study_ids]
+        hdf5_paths = [f for f in hdf5_paths if f.split("/")[-1].split(".")[0] in study_ids]
 
-        existing_file_names = {os.path.basename(f) for f in hdf5_paths}
-        hdf5_paths = [
-            f for f in glob.glob(os.path.join(config["model_path"], config["dataset"], "**", "*.hdf5"), recursive=True)
-            if os.path.basename(f) in existing_file_names
-        ]
+        ## keep only hdf5 files that have corresponding label files
+        hdf5_paths_ids = set([os.path.basename(hdf5_path).split(".")[0] for hdf5_path in hdf5_paths])
+
+        hdf5_paths_new = []
+        for dataset_name in dataset:
+            hdf5_paths_new += glob.glob(os.path.join(config["embedding_dir"], dataset_name, "**", "*.hdf5"), recursive=True)
+        
+        hdf5_paths_new = [item for item in hdf5_paths_new if os.path.basename(item).split(".")[0] in hdf5_paths_ids]
+        hdf5_paths = hdf5_paths_new
+        hdf5_paths = [f for f in hdf5_paths if os.path.exists(f)]
 
         # if split == "train": 
         if config["max_files"]:
@@ -543,7 +593,7 @@ class DiagnosisFinetuneFullCOXPHWithDemoDataset(Dataset):
 
         existing_file_names = {os.path.basename(f) for f in hdf5_paths}
         hdf5_paths = [
-            f for f in glob.glob(os.path.join(config["model_path"], config["dataset"], "**", "*.hdf5"), recursive=True)
+            f for f in glob.glob(os.path.join(config["embedding_dir"], "**", "*.hdf5"), recursive=True)
             if os.path.basename(f) in existing_file_names
         ]
 
@@ -679,7 +729,7 @@ class DiagnosisFinetuneDemoOnlyDataset(Dataset):
 
         existing_file_names = {os.path.basename(f) for f in hdf5_paths}
         hdf5_paths = [
-            f for f in glob.glob(os.path.join(config["model_path"], config["dataset"], "**", "*.hdf5"), recursive=True)
+            f for f in glob.glob(os.path.join(config["embedding_dir"], "**", "*.hdf5"), recursive=True)
             if os.path.basename(f) in existing_file_names
         ]
 
@@ -732,6 +782,127 @@ def demo_only_collate_fn(batch):
     is_event = torch.stack(is_event)
 
     return demo_feats, event_time, is_event, hdf5_path_list
+
+
+## implementation of dataset which is for disorder prediction task (classification) 
+class DisorderDataset(Dataset):
+    def __init__(self,
+                 config,
+                 channel_groups,
+                 hdf5_paths=[],
+                 split="train"):
+        self.config = config
+        self.channel_groups = channel_groups
+        self.max_seq_len = config["model_params"]["max_seq_length"]
+        self.max_channels = config["max_channels"]
+        # load the labels 
+        labels_df = pd.read_csv(self.config["labels_path"])
+        labels_df = labels_df.set_index('Study ID')
+        study_ids = set(labels_df.index.astype(str))
+
+        dataset_names = [d.strip() for d in self.config["dataset"].split(",")]
+
+        split_paths = load_data(config["split_path"])[split]
+        split_files = {
+            os.path.basename(p) for p in split_paths
+        }
+
+        hdf5_paths = []
+        for dataset_name in dataset_names:
+            candidate_paths = glob.glob(
+                os.path.join(config["embedding_dir"], f"{dataset_name}_5min_agg", "*.hdf5")
+            )
+            hdf5_paths.extend(
+                [p for p in candidate_paths if os.path.basename(p) in split_files]
+            )
+
+        # final sanity filter
+        hdf5_paths = [p for p in hdf5_paths if os.path.exists(p)]
+
+        if config.get("max_files"):
+            hdf5_paths = hdf5_paths[: config["max_files"]]
+
+        # build the index map 
+        labels_dict = {}
+        for study_id in tqdm(study_ids):
+            sid = str(study_id)
+            if sid in labels_df.index.astype(str).values:
+                label = int(labels_df.loc[sid]['label'])
+            else: 
+                continue 
+            labels_dict[sid] = label
+        
+        # build the index map for the dataset 
+        self.index_map = []
+        for path in hdf5_paths:
+            sid = os.path.basename(path).split("/")[-1].split("-raw.hdf5")[0]
+            if sid in labels_dict:
+                self.index_map.append((path, labels_dict[sid]))
+        logger.info(f"Number of files in {split} set: {len(hdf5_paths)}")
+        logger.info(f"Number of usable files in {split} set: {len(self.index_map)}")
+        self.total_len = len(self.index_map)
+    
+    def __len__(self):
+        return self.total_len
+
+    def __getitem__(self, index):
+        hdf5_path, label = self.index_map[index]
+        x_data = []
+        with h5py.File(hdf5_path, 'r') as hf:
+            dset_names = []
+            for dset_name in hf.keys():
+                if isinstance(hf[dset_name], h5py.Dataset) and dset_name in self.config["modality_types"]:
+                    dset_names.append(dset_name)
+            
+            random.shuffle(dset_names)
+            for dataset_name in dset_names:
+                x_data.append(hf[dataset_name][:])
+        if not x_data:
+            # skip data point as empty 
+            return self.__getitem__((index + 1) % self.total_len)
+
+        # numpy array
+        x_data = np.array(x_data)
+
+        # convert to tensor
+        x_data = torch.tensor(x_data, dtype=torch.float32)
+        y = torch.tensor(label, dtype=torch.long)
+        return x_data, y, self.max_channels, self.max_seq_len, hdf5_path
+    
+        
+def disorder_collate_fn(batch): 
+    x_data, y, max_channels_list, max_seq_len_list, hdf5_path_list = zip(*batch)
+    num_channels = max(max_channels_list)
+
+    if max_seq_len_list[0] == None:
+        max_seq_len = max([item.size(1) for item in x_data])
+    else:
+        max_seq_len = max_seq_len_list[0]
+
+    padded_x_data = []
+    padded_mask = []
+    for item in x_data:
+        c, s, e = item.size()
+        c = min(c, num_channels)
+        s = min(s, max_seq_len)  # Ensure the sequence length doesn't exceed max_seq_len
+
+        # Create a padded tensor and a mask tensor
+        padded_item = torch.zeros((num_channels, max_seq_len, e))
+        mask = torch.ones((num_channels, max_seq_len))
+
+        # Copy the actual data to the padded tensor and set the mask for real data
+        padded_item[:c, :s, :e] = item[:c, :s, :e]
+        mask[:c, :s] = 0  # 0 for real data, 1 for padding
+
+        padded_x_data.append(padded_item)
+        padded_mask.append(mask)
+    
+    # Stack all tensors into a batch
+    x_data = torch.stack(padded_x_data)
+    y = torch.stack(y)
+    padded_mask = torch.stack(padded_mask)
+    
+    return x_data, y, padded_mask, hdf5_path_list
 
 
 class SupervisedDiagnosisFullCOXPHWithDemoDataset(Dataset):

@@ -52,7 +52,6 @@ class Tokenizer(nn.Module):
         )
 
     def forward(self, x):
-        
         B, C, T = x.shape
         x = x.view(B, C, -1, self.input_size)
         x = x.permute(0, 1, 2, 3).contiguous().view(-1, 1, self.input_size)
@@ -129,7 +128,6 @@ class SetTransformer(nn.Module):
         self.temporal_pooling = AttentionPooling(embed_dim, num_heads=pooling_head, dropout=dropout)
 
     def forward(self, x, mask):
-
         x = self.patch_embedding(x)
         B, C, S, E = x.shape
         x = rearrange(x, 'b c s e -> (b s) c e')
@@ -146,7 +144,7 @@ class SetTransformer(nn.Module):
         x = self.positional_encoding(x)
         x = self.layer_norm(x)
 
-        x = self.transformer_encoder(x)
+        x = self.transformer_encoder(x) # mixes across the timesteps (in our case, the 5 minutes)
         embedding = x.clone()
         x = self.temporal_pooling(x)
         return x, embedding
@@ -193,25 +191,31 @@ class SleepEventLSTMClassifier(nn.Module):
         if mask_spatial.dtype != torch.bool:
             mask_spatial = mask_spatial.to(dtype=torch.bool)
 
-        # Apply spatial pooling
+        # Apply spatial pooling; combines the 4 modalities at each timestep (B, C, S, E) -> (B, S, E)
         x = self.spatial_pooling(x, mask_spatial)
         
         # Reshape to (B, S, E) after pooling
         x = x.view(B, S, E)
 
         # Apply positional encoding and layer normalization
-        x = self.positional_encoding(x)
+        x = self.positional_encoding(x) ## add positional encoding which injects time order! 
         x = self.layer_norm(x)
 
         # Apply transformer encoder for spatial modeling
         mask_temporal = mask[:, 0, :]
-        x = self.transformer_encoder(x, src_key_padding_mask=mask_temporal)
+        bad = mask_temporal.all(dim=1)
+        if bad.any():
+            print("ALL TIMESTEPS MASKED for samples:", bad.nonzero())
+        ## transformer encoder: here context matters! each time token attends to all other tokens in the window! (window_length = context = S)
+        ## each token now gets contextualized (token at time t knows about other times in that window!)
+        x = self.transformer_encoder(x, src_key_padding_mask=mask_temporal) # attention over time (expensive!)
 
         # Apply LSTM for temporal modeling
-        x, _ = self.lstm(x)  # Shape: (B, S, E)
+        ## here we process tokens in the order! memory is linear (S)
+        x, _ = self.lstm(x)  # Shape: (B, S, E) (more temporal smoothing)
 
         # Apply the final fully connected layer for classification
-        x = self.fc(x)  # Shape: (B, S, num_classes)
+        x = self.fc(x)  # Shape: (B, S, num_classes) - per-timestep classification
 
         return x, mask[:, 0, :]  # Return mask along temporal dimension
 
@@ -276,6 +280,68 @@ class DiagnosisFinetuneFullLSTMCOXPH(nn.Module):
         hazards = self.disease_heads(x)
         
         return hazards
+
+
+class DiagnosisFinetuneFullLSTMClassifier(nn.Module):
+    def __init__(self, embed_dim, num_heads, num_layers, num_classes, pooling_head=4, dropout=0.1, max_seq_length=128):
+        super(DiagnosisFinetuneFullLSTMClassifier, self).__init__()
+        self.spatial_pooling = AttentionPooling(embed_dim, num_heads=pooling_head, dropout=dropout)
+
+        if max_seq_length is None:
+            max_seq_length = 20000
+        self.positional_encoding = PositionalEncoding(max_seq_length, embed_dim)
+        self.layer_norm = nn.LayerNorm(embed_dim)
+
+        self.lstm = nn.LSTM(
+            input_size=embed_dim, 
+            hidden_size=embed_dim // 2, 
+            num_layers=num_layers, 
+            batch_first=True, 
+            bidirectional=True
+        )
+
+        self.disease_heads = nn.Linear(embed_dim, num_classes)
+
+    def forward(self, x, mask):
+        B, C, S, E = x.shape
+        
+        # Rearrange for spatial pooling
+        x = rearrange(x, 'b c s e -> (b s) c e')
+
+        mask_spatial = mask[:, :, 0]
+        mask_spatial = mask_spatial.unsqueeze(1).expand(-1, S, -1)
+        mask_spatial = rearrange(mask_spatial, 'b t c -> (b t) c')
+
+        # Ensure the mask is boolean
+        mask_spatial = mask_spatial.to(dtype=torch.bool)
+
+        # Apply spatial pooling
+        x = self.spatial_pooling(x, mask_spatial)
+        x = x.view(B, S, E)
+
+        # Rearrange mask for temporal pooling
+        mask_temporal = mask[:, 0, :]  # Use the mask along the temporal dimension
+
+        # Compute the lengths for packing based on the mask
+        # Since padding tokens are 1, invert the mask to count valid tokens
+        lengths = (mask_temporal == 0).sum(dim=1).cpu()
+
+        # Pack the sequence for LSTM
+        packed_x = rnn_utils.pack_padded_sequence(x, lengths, batch_first=True, enforce_sorted=False)
+
+        # Pass the packed sequence through the LSTM
+        packed_out, _ = self.lstm(packed_x)
+
+        # Unpack the sequence
+        x, _ = rnn_utils.pad_packed_sequence(packed_out, batch_first=True)
+
+        # Apply mean pooling only over valid lengths
+        x = torch.stack([x[i, :lengths[i]].mean(dim=0) for i in range(B)])
+
+        # Apply the disease head to get logits
+        logits = self.disease_heads(x)
+        
+        return logits
 
 
 class DiagnosisFinetuneFullLSTMCOXPHWithDemo(nn.Module):

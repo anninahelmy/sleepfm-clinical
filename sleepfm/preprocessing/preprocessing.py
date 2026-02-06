@@ -34,7 +34,9 @@ class EDFToHDF5Converter:
 
     def get_files(self):
         # Search for all '.edf' files within each subdirectory of the root directory
-        file_paths = glob.glob(os.path.join(self.root_dir, '**/*.[eE][dD][fF]'), recursive=True)
+        file_paths = glob.glob(os.path.join(self.root_dir, '*.[eE][dD][fF]'), recursive=True)
+        
+        file_paths += glob.glob(os.path.join(self.root_dir, '*.[fF][iI][fF]'), recursive=True)
         file_names = [os.path.basename(path) for path in file_paths]
         return file_paths, file_names
     
@@ -142,9 +144,16 @@ class EDFToHDF5Converter:
             channel_names = np.array([edf.getLabel(i) for i in range(edf.signals_in_file)])
             # annotations = []#edf.readAnnotations()
         return signals, sample_rates, channel_names
+    
     def read_edf(self, file_path):
         logger.info('reading edf')
-        raw = mne.io.read_raw_edf(file_path, preload=True)
+        ext = os.path.splitext(file_path)[1].lower()
+        if ext == '.edf': 
+            raw = mne.io.read_raw_edf(file_path, preload=True)
+        elif ext == '.fif': 
+            raw = mne.io.read_raw_fif(file_path, preload=True)
+        else: 
+            raise ValueError(f"Unsupported file extension: {ext}")
         signals = [raw.get_data(picks=[ch_name])[0] for ch_name in raw.ch_names]
         sample_rates = np.array([raw.info['sfreq'] for _ in raw.ch_names])
         channel_names = np.array(raw.ch_names)
@@ -172,7 +181,6 @@ class EDFToHDF5Converter:
         return standardized_signal
         
     def filter_signal(self, signal, sample_rate):
-        print("Filtering signal")
         nyquist_freq = sample_rate / 2
         cutoff = min(self.resample_rate / 2, nyquist_freq)
         normalized_cutoff = cutoff / nyquist_freq
@@ -262,6 +270,10 @@ class EDFToHDF5Converter:
                 replace_str = ".edf"
             elif edf_file.endswith(".EDF"):
                 replace_str = ".EDF"
+            elif edf_file.endswith(".fif"):
+                replace_str = ".fif"
+            else: 
+                raise ValueError(f"Unsupported file extension for file: {edf_file}")
             hdf5_file = os.path.join(self.target_dir, edf_file.split('/')[-1].replace(replace_str, '.hdf5'))
 
             if os.path.exists(hdf5_file):
@@ -284,10 +296,9 @@ class EDFToHDF5Converter:
                 replace_str = ".edf"
             elif edf_file.endswith(".EDF"):
                 replace_str = ".EDF"
+            elif edf_file.endswith(".fif"):
+                replace_str = ".fif"
             hdf5_file = os.path.join(self.target_dir,edf_file.split('/')[-1].replace(replace_str, '.hdf5'))
-            # logger.info(edf_file)
-            # logger.info(hdf5_file)
-
             try:
                 self.convert(edf_file, hdf5_file)
             except Exception as e:

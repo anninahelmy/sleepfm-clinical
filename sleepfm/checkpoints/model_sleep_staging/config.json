@@ -17,7 +17,7 @@
     "epochs": 20,
     "lr": 0.001,
     "num_workers": 8,
-    "model_path": "../sleepfm/checkpoints/model_base/best.pt",
+    "model_path": "checkpoints/model_base/best.pt",
     "split_path": "../sleepfm/configs/dataset_split.json",
     "labels_path": "path/to/sleep/staging/labels",
     "save_iter": 1000,

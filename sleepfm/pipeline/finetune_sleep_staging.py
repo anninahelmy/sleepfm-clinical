@@ -10,14 +10,15 @@ import os
 from datetime import datetime
 import sys
 sys.path.append("../")
-from utils import *
-from models.models import SleepEventLSTMClassifier
-from models.dataset import SleepEventClassificationDataset as Dataset
-from models.dataset import sleep_event_finetune_full_collate_fn as collate_fn 
+
+from sleepfm.utils import *
+from sleepfm.models.models import SleepEventLSTMClassifier
+from sleepfm.models.dataset import SleepEventClassificationDataset as Dataset
+from sleepfm.models.dataset import sleep_event_finetune_full_collate_fn as collate_fn 
 from tqdm import tqdm
 import pandas as pd
 import torch.nn.functional as F
-
+# iimport early stopping from pytorch 
 
 def masked_cross_entropy_loss(outputs, y_data, mask):
     # Reshape outputs and labels to (B * seq_len, num_classes) and (B * seq_len,)
@@ -25,6 +26,11 @@ def masked_cross_entropy_loss(outputs, y_data, mask):
     outputs = outputs.reshape(B * seq_len, num_classes)
     y_data = y_data.reshape(B * seq_len).long()  # Convert y_data to Long for cross_entropy
     mask = mask.reshape(B * seq_len)
+    
+    if (y_data.min() < 0) or (y_data.max() >= num_classes):
+        print("BAD LABELS:", y_data.min().item(), y_data.max().item(), "num_classes:", num_classes)
+        bad = (y_data < 0) | (y_data >= num_classes)
+        print("num bad:", bad.sum().item())
 
     class_weights = {0: 1,
                     1: 4,
@@ -37,14 +43,34 @@ def masked_cross_entropy_loss(outputs, y_data, mask):
     for cls, weight in class_weights.items():
         weights_tensor[cls] = weight
 
-    weights_tensor = torch.tensor(weights_tensor, device=outputs.device) 
+    weights_tensor = weights_tensor.to(device=outputs.device)
 
+    # check if outputs, y_data, mask contain nan
+    if torch.isnan(outputs).any():
+        print("NAN in outputs")
+    if torch.isnan(y_data).any():
+        print("NAN in y_data")
+    if torch.isnan(mask).any():
+        print("NAN in mask")
     loss = F.cross_entropy(outputs, y_data, weight=weights_tensor, reduction='none')
-
+    # check if loss is nan 
+    if torch.isnan(loss).any():
+        print("LOSS IS NAN BEFORE MASKING")
+        print("outputs:", outputs)
+        print("y_data:", y_data)
+        print("mask:", mask)
     loss = loss * (mask == 0).float() 
 
-    loss = loss.sum() / (mask == 0).float().sum()
+    den = (mask == 0).float().sum()
+    if den.item() == 0:
+        print("WARNING: all positions masked -> division by zero")
     
+    loss = loss.sum() / (mask == 0).float().sum()
+    if torch.isnan(loss):
+        print("LOSS IS NAN")
+        print("outputs:", outputs)
+        print("y_data:", y_data)
+        print("mask:", mask)
     return loss
 
 
@@ -71,15 +97,17 @@ def finetune_sleep_staging(config_path, channel_groups_path, checkpoint_path, sp
 
     dataset_prefix = "_".join(config["dataset"].split(","))
 
-    if checkpoint_path:
-        output = checkpoint_path
-        config = load_data(os.path.join(output, "config.json"))
-    else:
-        output = os.path.join(config["model_path"], f"{config['model']}_{dataset_prefix}_{prefix}_{channel_like_string}")
-        os.makedirs(output, exist_ok=True)
-    
+    ## output path is always new, even when resuming from checkpoint! 
+    output = os.path.join(config["checkpoint_dir"], f"{config['model']}_{channel_like_string}_{current_timestamp}")
+    os.makedirs(output, exist_ok=True)
+
+    ## if resuming from checkpoint, load config from there
+    if checkpoint_path: 
+        config = load_data(os.path.join(checkpoint_path, "config.json"))
+        logger.info(f"Config from checkpoint loaded.")
+   
     # Set up logging
-    logger.info(f"Model path: {output}")
+    logger.info(f"Checkpoint path: {output}")
     logger.info(f"Split Path: {config['split_path']}")
     logger.add("logs/training_{time}.log", rotation="10 MB")
     logger.info("Loaded configuration file")
@@ -90,6 +118,7 @@ def finetune_sleep_staging(config_path, channel_groups_path, checkpoint_path, sp
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info(f"Using device: {device}")
 
+
     # Initialize model
     model_params = config['model_params']
     model_class = getattr(sys.modules[__name__], config['model'])
@@ -97,10 +126,64 @@ def finetune_sleep_staging(config_path, channel_groups_path, checkpoint_path, sp
     model = model_class(**model_params).to(device)
     model_name = type(model).__name__
 
+       ## Load checkpoint if provided
+    if checkpoint_path:
+        # allow passing either a directory or a direct file path
+        if os.path.isdir(checkpoint_path):
+            ckpt_file = os.path.join(checkpoint_path, "checkpoint.pth")
+            best_file = os.path.join(checkpoint_path, "best.pth")
+        else:
+            ckpt_file = checkpoint_path
+            best_file = checkpoint_path
+
+        if os.path.isfile(ckpt_file):
+            logger.info(f"Loading training checkpoint: {ckpt_file}")
+            ckpt = torch.load(ckpt_file, map_location=device)
+
+            start_epoch = ckpt.get("epoch", 0)
+            state = ckpt.get("model_state_dict", ckpt)  # fallback if file is just a state_dict
+
+            # strip DataParallel prefix if needed
+            if any(k.startswith("module.") for k in state.keys()):
+                state = {k.replace("module.", "", 1): v for k, v in state.items()}
+
+            model.load_state_dict(state, strict=True)
+
+            if "optimizer_state_dict" in ckpt:
+                optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+                logger.info("Optimizer state loaded from checkpoint.")
+            logger.info("Checkpoint loaded. Resuming training.")
+
+        elif os.path.isfile(best_file):
+            logger.info(f"Loading best weights: {best_file}")
+            state = torch.load(best_file, map_location=device)
+
+            if any(k.startswith("module.") for k in state.keys()):
+                state = {k.replace("module.", "", 1): v for k, v in state.items()}
+
+            model.load_state_dict(state, strict=True)
+            start_epoch = 0
+            logger.info("Best weights loaded. Starting new optimizer state.")
+
+        else:
+            logger.info("No checkpoint found. Initializing from scratch.")
+            start_epoch = 0
 
     if torch.cuda.device_count() > 1:
         model = nn.DataParallel(model)
         logger.info(f"Using {torch.cuda.device_count()} GPUs")
+
+    ## Freezzing of layers; @todo: make configurable and create also a function for it to make it cleaner
+    for name, p in model.named_parameters():
+        p.requires_grad = name.startswith("fc.")
+    trainable = [n for n,p in model.named_parameters() if p.requires_grad]
+    logger.info(f"Trainable params: {len(trainable)}")
+    logger.info("\n".join(trainable[:50]))
+
+    # Optimizer and loss function
+    optimizer = optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()), lr=config['lr'], )
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=config['scheduler_factor'], patience=config['scheduler_patience'], verbose=True)
+ 
 
     logger.info(f"Model initialized: {model_name}")
     total_layers, total_params = count_parameters(model)
@@ -123,28 +206,15 @@ def finetune_sleep_staging(config_path, channel_groups_path, checkpoint_path, sp
 
     logger.info(f'Data Loaded!')
 
-    # Optimizer and loss function
-    optimizer = optim.AdamW(model.parameters(), lr=config['lr'])
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.1, patience=10, verbose=True)
 
-    start_epoch = 0
     best_val_loss = float('inf')
-    if checkpoint_path:
-        checkpoint_path = os.path.join(output, "checkpoint.pth")
-        if os.path.isfile(checkpoint_path):
-            logger.info(f"Loading checkpoint '{checkpoint_path}'")
-            checkpoint = torch.load(checkpoint_path)
-            start_epoch = checkpoint['epoch']
-            model.load_state_dict(checkpoint['model_state_dict'])
-            optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-            logger.info(f"Checkpoint loaded. Resuming from epoch {start_epoch}.")
-        else:
-            logger.info(f"Initializing the model from scratch...")
+    
 
     # Set up Weights & Biases
     if config["use_wandb"]:
         current_timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        wandb.init(project="PSG-fm", name=f"run_at_{current_timestamp}", config=config)
+        # @todo: fix the name to be more descriptive
+        wandb.init(project="SleepFM-iSPHYNCS", name=f"run_at_{current_timestamp}", config=config, entity = "mariecheferli")
     
     # Training loop
     num_epochs = config.get('epochs', 8)
@@ -158,10 +228,15 @@ def finetune_sleep_staging(config_path, channel_groups_path, checkpoint_path, sp
         model.train()
         running_loss = 0.0
         for i, (x_data, y_data, padded_matrix, hdf5_path_list) in enumerate(tqdm(train_loader, desc=f"Epoch {epoch + 1}/{num_epochs}")):
-            
+          
+            # x data with shape (B, C, context window (60 == 5 minute window), embed_dimension)
             x_data, y_data, padded_matrix, hdf5_path_list = x_data.to(device), y_data.to(device), padded_matrix.to(device), list(hdf5_path_list)
+            
+            if x_data.isnan().any():
+                logger.error(f"NaN detected in x_data at Epoch [{epoch + 1}/{num_epochs}], Iteration [{i + 1}]")
+                continue
             outputs, mask = model(x_data, padded_matrix)
-
+        
             loss = masked_cross_entropy_loss(outputs, y_data, mask)
             loss.backward()
             optimizer.step()
@@ -171,7 +246,7 @@ def finetune_sleep_staging(config_path, channel_groups_path, checkpoint_path, sp
 
             if (i + 1) % log_interval == 0:
                 avg_loss = running_loss / (i + 1)
-                logger.info(f"Epoch [{epoch + 1}/{num_epochs}], Step [{i + 1}/{len(train_loader)}], Loss: {avg_loss:.4f}")
+                #logger.info(f"Epoch [{epoch + 1}/{num_epochs}], Step [{i + 1}/{len(train_loader)}], Loss: {avg_loss:.4f}")
                 if config["use_wandb"]:
                     wandb.log({"Train Loss": avg_loss, "Step": (epoch * len(train_loader)) + i + 1})
 
@@ -196,12 +271,15 @@ def finetune_sleep_staging(config_path, channel_groups_path, checkpoint_path, sp
                         x_data, y_data, padded_matrix, hdf5_path_list = x_data.to(device), y_data.to(device), padded_matrix.to(device), list(hdf5_path_list)
                         outputs, mask = model(x_data, padded_matrix)
                         loss = masked_cross_entropy_loss(outputs, y_data, mask)
+                        if torch.isnan(loss):
+                            logger.error(f"NaN detected in validation loss at Epoch [{epoch + 1}/{num_epochs}], Iteration [{i + 1}]")
+                            continue                    
                         val_loss += loss.item()
                         all_targets.append(y_data.cpu().numpy())
                         all_outputs.append(torch.sigmoid(outputs).cpu().numpy())
 
                 val_loss /= len(val_loader)
-                logger.info(f"Validation Loss after Epoch [{epoch + 1}/{num_epochs}], Iteration [{i + 1}]: {val_loss:.4f}")
+                #logger.info(f"Validation Loss after Epoch [{epoch + 1}/{num_epochs}], Iteration [{i + 1}]: {val_loss:.4f}")
 
                 if config["use_wandb"]:
                     wandb.log({
@@ -251,10 +329,13 @@ def finetune_sleep_staging(config_path, channel_groups_path, checkpoint_path, sp
 
         if val_loss < best_val_loss:
             best_val_loss = val_loss
-            best_model_path = os.path.join(output, "best.pth")
+            best_model_path = os.path.join(output, "checkpoint.pth")
             torch.save(model.state_dict(), best_model_path)
             save_data(config, os.path.join(output, "config.json"))
             logger.info(f"Best model saved at {best_model_path}")
+        
+        ## Early Stopping 
+
 
         scheduler.step(val_loss)
         model.train()

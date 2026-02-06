@@ -183,4 +183,10 @@ cython_debug/
 
 # Folders to ignore 
 /data
-/src/playground
+/sleepfm/playground
+/sleepfm/checkpoints
+/sleepfm/wandb
+/sleepfm/problem_hdf5.txt
+/sleepfm/wandb
+/sleepfm/pipeline/logs
+/sleepfm/pipeline/wandb

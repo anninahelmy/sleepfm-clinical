@@ -59,7 +59,7 @@ def evaluate_sleep_staging(config_path, channel_groups_path, output_path, split,
     logger.info(f'Loading Data...')
 
     # Load checkpoint
-    checkpoint_path = os.path.join(output_path, "best.pth")
+    checkpoint_path = os.path.join(output_path, "checkpoint.pth")
     if os.path.isfile(checkpoint_path):
         logger.info(f"Loading checkpoint '{checkpoint_path}'")
         checkpoint = torch.load(checkpoint_path)
@@ -79,7 +79,7 @@ def evaluate_sleep_staging(config_path, channel_groups_path, output_path, split,
 
     # Initialize dataset and dataloaders
     test_dataset = Dataset(config, channel_groups, split=split)
-
+    
     num_workers = config.get('num_workers', 4) 
     num_workers = 4
     logger.info(f'Number of workers: {num_workers}')

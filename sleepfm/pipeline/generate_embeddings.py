@@ -5,9 +5,9 @@ from loguru import logger
 import os
 import sys
 sys.path.append("../")
-from utils import *
-from models.dataset import SetTransformerDataset, collate_fn
-from models.models import SetTransformer
+from sleepfm.utils import *
+from sleepfm.models.dataset import SetTransformerDataset, collate_fn
+from sleepfm.models.models import SetTransformer
 import click
 import time
 import math
@@ -27,6 +27,7 @@ import h5py
 @click.option("--splits", type=str, default='train,validation,test')
 @click.option("--num_workers", type=int, default=16)
 @click.option("--batch_size", type=int, default=128)
+@click.option("--embedding_path", type=str)
 def generate_embeddings(
     model_path,
     dataset_name, 
@@ -34,7 +35,8 @@ def generate_embeddings(
     split_path,
     splits,
     num_workers, 
-    batch_size
+    batch_size,
+    embedding_path
 ):
     config_path = os.path.join(model_path, "config.json")
     config = load_config(config_path)
@@ -44,8 +46,8 @@ def generate_embeddings(
 
     dataset_name = dataset_name.lower()
 
-    output = os.path.join(model_path, f"{dataset_name}")
-    output_5min_agg = os.path.join(model_path, f"{dataset_name}_5min_agg")
+    output = os.path.join(embedding_path, f"{dataset_name}")
+    output_5min_agg = os.path.join(embedding_path, f"{dataset_name}_5min_agg")
     os.makedirs(output, exist_ok=True)
     os.makedirs(output_5min_agg, exist_ok=True)
 
@@ -87,6 +89,13 @@ def generate_embeddings(
     logger.info(f"Number of files to process: {len(hdf5_paths)}")
 
     dataset = SetTransformerDataset(config, channel_groups, hdf5_paths=hdf5_paths, split="test")
+    indexed_files = set(fp for fp, _, _ in dataset.index_map)
+    logger.info(f"Files provided: {len(dataset.hdf5_paths)}")
+    logger.info(f"Files that actually yielded >=1 chunk: {len(indexed_files)}")
+    logger.info(f"Total chunks (dataset length): {len(dataset)}")
+    skipped = [p for p in dataset.hdf5_paths if p not in indexed_files]
+    logger.info(f"Skipped files (0 chunks): {len(skipped)}")
+    logger.info(f"First 10 skipped: {skipped[:10]}")
     dataloader = torch.utils.data.DataLoader(dataset, 
                                              batch_size=batch_size, 
                                              num_workers=num_workers, 
