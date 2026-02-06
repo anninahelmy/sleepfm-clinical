@@ -448,22 +448,21 @@ class DiagnosisFinetuneFullCOXPHDataset(Dataset):
     
         hdf5_paths = load_data(config["split_path"])[split]
         study_ids = set(is_event_df.index)
-        hdf5_paths = load_data(config["split_path"])[split]
-        hdf5_paths = [os.path.join(data_path, path) for path in hdf5_paths]
+
+        # hdf5_paths = [f for f in hdf5_paths if os.path.exists(f)]
+        # hdf5_paths = [f for f in hdf5_paths if f.split("/")[-1].split(".")[0] in study_ids]
+
+        # hdf5_paths = [os.path.join(config["model_path"], config["dataset"], item.split("/")[-1]) for item in hdf5_paths]
+        # hdf5_paths = [f for f in hdf5_paths if os.path.exists(f)]
 
         hdf5_paths = [f for f in hdf5_paths if os.path.exists(f)]
-        hdf5_paths = [f for f in hdf5_paths if f.split("/")[-1].split(".")[0] in study_ids]
+        hdf5_paths = [f for f in hdf5_paths if os.path.basename(f).split(".")[0] in study_ids]
 
-        ## keep only hdf5 files that have corresponding label files
-        hdf5_paths_ids = set([os.path.basename(hdf5_path).split(".")[0] for hdf5_path in hdf5_paths])
-
-        hdf5_paths_new = []
-        for dataset_name in dataset:
-            hdf5_paths_new += glob.glob(os.path.join(config["embedding_dir"], dataset_name, "**", "*.hdf5"), recursive=True)
-        
-        hdf5_paths_new = [item for item in hdf5_paths_new if os.path.basename(item).split(".")[0] in hdf5_paths_ids]
-        hdf5_paths = hdf5_paths_new
-        hdf5_paths = [f for f in hdf5_paths if os.path.exists(f)]
+        existing_file_names = {os.path.basename(f) for f in hdf5_paths}
+        hdf5_paths = [
+            f for f in glob.glob(os.path.join(config["model_path"], config["dataset"], "**", "*.hdf5"), recursive=True)
+            if os.path.basename(f) in existing_file_names
+        ]
 
         # if split == "train": 
         if config["max_files"]:
@@ -478,7 +477,7 @@ class DiagnosisFinetuneFullCOXPHDataset(Dataset):
             is_event_row = list(is_event_df.loc[study_id].values)
             event_time_row = list(event_time_df.loc[study_id].values)
 
-            # values = [[event_time, is_event] for is_event, event_time in zip(is_event_row, event_time_row)]
+            # values = [[event_time, is_event] for is_event, event_time in zip(is_event_row, event_time_row)]   
             labels_dict[study_id] = {
                 "is_event": is_event_row,
                 "event_time": event_time_row
@@ -810,7 +809,7 @@ class DisorderDataset(Dataset):
         hdf5_paths = []
         for dataset_name in dataset_names:
             candidate_paths = glob.glob(
-                os.path.join(config["embedding_dir"], f"{dataset_name}_5min_agg", "*.hdf5")
+                os.path.join(config["embedding_dir"], f"{dataset_name}", "*.hdf5")
             )
             hdf5_paths.extend(
                 [p for p in candidate_paths if os.path.basename(p) in split_files]
@@ -904,6 +903,84 @@ def disorder_collate_fn(batch):
     
     return x_data, y, padded_mask, hdf5_path_list
 
+class DisorderEmbeddingExtractionDataset(Dataset):
+    "run the frozen ATtention + LSTM model once and save patient embeddings"
+    
+    def __init__(self, config, channel_groups, splits = "train"): 
+        self.config = config
+        self.channel_groups = channel_groups
+        self.max_seq_len = config["model_params"]["max_seq_length"]
+        self.max_channels = config["max_channels"]
+
+        labels_df = pd.read_csv(config["labels_path"])
+        labels_df["Study ID"] = labels_df["Study ID"].astype(str)
+        labels_df = labels_df.set_index("Study ID")
+        self.labels_dict = labels_df["label"].astype(int).to_dict()
+        hdf5_paths = []
+        for split in splits:
+            hdf5_paths += load_data(config["split_path"])[split]
+        self.paths = []
+        for dataset_name in config["dataset"].split(","):
+            self.paths += glob.glob(
+                os.path.join(config["embedding_dir"], dataset_name.strip(), "*.hdf5")
+            )
+
+        self.index = []
+        for p in self.paths:
+            sid = os.path.basename(p).replace("-raw.hdf5", "").replace(".hdf5", "")
+            if sid in self.labels_dict.keys():
+                self.index.append((p, sid, self.labels_dict[sid]))
+
+        logger.info(f"{split}: found={len(hdf5_paths)} usable={len(self.index)}")
+        self.total_len = len(self.index)
+    
+    def __len__(self):
+        return self.total_len
+    
+    def __getitem__(self, idx):
+        path, sid, label = self.index[idx]
+
+        # load modalities in deterministic order
+        x_list = []
+        with h5py.File(path, "r") as hf:
+            for modality in self.config["modality_types"]:
+                if modality in hf and isinstance(hf[modality], h5py.Dataset):
+                    x_list.append(hf[modality][:])
+
+        if len(x_list) == 0:
+            # skip empty file
+            return self.__getitem__((idx + 1) % self.total_len)
+
+        x = torch.tensor(np.array(x_list), dtype=torch.float32)  # (C, S, E)
+        y = torch.tensor(int(label), dtype=torch.long)
+
+        return x, y, self.max_channels, self.max_seq_len, sid
+
+def disorder_embedding_collate_fn(batch):
+    x_data, y_data, max_channels, max_seq_len, sid_list = zip(*batch)
+    num_channels = max(max_channels)
+    max_seq_len = max_seq_len[0] if max_seq_len[0] is not None else max([item.size(1) for item in x_data])
+    padded_x_data = []
+    padded_mask = []
+    for x in x_data:
+        c, s, e = x.size()
+        c = min(c, num_channels)
+        s = min(s, max_seq_len)
+
+        out = torch.zeros((num_channels, max_seq_len, e), dtype=torch.float32)
+        m = torch.ones((num_channels, max_seq_len), dtype=torch.float32)  # 1=pad, 0=valid
+
+        out[:c, :s, :e] = x[:c, :s, :e]
+        m[:c, :s] = 0.0
+
+        padded_x_data.append(out)
+        padded_mask.append(m)
+
+    x_batch = torch.stack(padded_x_data)          # (B, C, S, E)
+    y_batch = torch.stack(y_data)            # (B,)
+    mask_batch = torch.stack(padded_mask)    # (B, C, S)
+
+    return x_batch, y_batch, mask_batch, list(sid_list)
 
 class SupervisedDiagnosisFullCOXPHWithDemoDataset(Dataset):
     def __init__(self, 
@@ -1044,3 +1121,57 @@ def supervised_diagnosis_full_coxph_with_demo_collate_fn(batch):
     padded_mask = torch.stack(padded_mask)
     
     return x_data, event_time, is_event, demo_feats, padded_mask, hdf5_path_list
+
+
+class EmbeddingDataset(Dataset): 
+    " load the Embedding files."    
+    def __init__(self, config, split = "train"): 
+        self.config = config
+
+        labels_df = pd.read_csv(config["labels_path"])
+        labels_df["Study ID"] = labels_df["Study ID"].astype(str)
+        labels_df = labels_df.set_index("Study ID")
+        self.labels_dict = labels_df["label"].astype(int).to_dict()
+        embedding_paths = []
+        embedding_paths = load_data(config["split_path"])[split]
+        
+        # maybe we need to add the correct path here. 
+
+        self.index = []
+        for p in embedding_paths:
+            p_ext = os.path.join(config["data_dir"], p)
+            sid = os.path.basename(p).replace("_embedding.npy", "").replace(".npy", "")
+            if sid in self.labels_dict.keys():
+                self.index.append((p_ext, sid, self.labels_dict[sid]))
+
+        logger.info(f"{split}: found={len(embedding_paths)} usable={len(self.index)}")
+        self.total_len = len(self.index)
+    
+    def __len__(self):
+        return self.total_len
+    
+    def __getitem__(self, idx):
+        path, sid, label = self.index[idx]
+
+        # load modalities in deterministic order
+        x_list = []
+        with open(path, "rb") as f:
+            embedding = np.load(f)
+            x_list.append(embedding)
+
+        if len(x_list) == 0:
+            # skip empty file
+            return self.__getitem__((idx + 1) % self.total_len)
+
+        x = torch.tensor(np.array(x_list), dtype=torch.float32)  # (E)
+        y = torch.tensor(int(label), dtype=torch.long)
+
+        return x, y, sid
+
+def disorder_embedding_collate_fn(batch):
+    x_data, y_data, sid_list = zip(*batch)
+    x_batch = torch.stack(x_data)          # (B, E)
+    y_batch = torch.stack(y_data)    
+    # squeze
+    x_batch = x_batch.squeeze(1).squeeze(1)  # (B, E)
+    return x_batch, y_batch, list(sid_list)

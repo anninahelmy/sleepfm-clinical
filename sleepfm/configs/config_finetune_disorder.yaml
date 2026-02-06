@@ -1,36 +1,31 @@
 # model config
 model_params:
   embed_dim: 128
-  num_heads: 4
-  num_layers: 2
   num_classes: 3
-  pooling_head: 4
-  dropout: 0.3
-  max_seq_length: 128
 
-max_channels: 4
-chunk_size: 60
 seed: 20
-model: 'DiagnosisFinetuneFullLSTMClassifier'
-
+model: 'ClassificationTask'
 dataset: 'dataset_sleepfm_sphyncs'
 
 batch_size: 16
-epochs: 10
+epochs: 30
 lr: 0.001
 num_workers: 12
-#model_path: 
+
+
 
 # For SHHS specific finetuning
-split_path: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/data/dataset_sleepfm_sphyncs/dataset_split.json'
+split_path: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/data/dataset_sleepfm_sphyncs/dataset_split_embeddings.json'
 labels_path: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/data/dataset_sleepfm_sphyncs/labels_diag.csv'
-embedding_dir: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/data/dataset_sleepfm_sphyncs/embeddings/'
+checkpoint_dir: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/sleepfm/checkpoints/model_isphyncs_diagnosis/'
+data_dir: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/data/'
 save_iter: 250
 eval_iter: 250
 log_interval: 10
 accumulation_steps: 16
-use_wandb: false
-
+use_wandb: true
+task: "diag_classification" # options: "diag_classifiaction", "diag_classification_age", "diag_classification_age_sex", ... 
+wandb_type: "sweep" # options: "sweep", "run", "none"
 # dataloader configs
 max_files: -1
 sampling_freq: 128

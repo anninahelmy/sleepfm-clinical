@@ -64,6 +64,7 @@ class Tokenizer(nn.Module):
 class AttentionPooling(nn.Module):
     def __init__(self, input_dim, num_heads=1, dropout=0.1):
         super(AttentionPooling, self).__init__()
+        ## transformer Encoder layer always attens over dimension 1 (here: the seq len dimension)
         self.transformer_layer = nn.TransformerEncoderLayer(
             d_model=input_dim, 
             nhead=num_heads,
@@ -177,6 +178,8 @@ class SleepEventLSTMClassifier(nn.Module):
         self.fc = nn.Linear(embed_dim, num_classes)
 
     def forward(self, x, mask):
+        # mask: (B, C, S); values 0:real, 1: padding 
+        # we feed  (batch, modalities, timesteps, embedding dim ) -> timesteps would be the number of 5-s tokens across the night 
         B, C, S, E = x.shape
         
         # Rearrange for spatial pooling
@@ -191,13 +194,19 @@ class SleepEventLSTMClassifier(nn.Module):
         if mask_spatial.dtype != torch.bool:
             mask_spatial = mask_spatial.to(dtype=torch.bool)
 
-        # Apply spatial pooling; combines the 4 modalities at each timestep (B, C, S, E) -> (B, S, E)
+        # Apply spatial pooling; combines the 4 modalities at each timestep (B, C, S, E) -> (B*S, C, E)
+        # transformer encoder mixed the C modalityies: (B*S, C, E)
+        # pooling collapses then channels (modalities) into one embedding per time step: (B*S, E)
         x = self.spatial_pooling(x, mask_spatial)
         
+        # convert each time step into own mini batch item; each row corresponds to one time token. 
+        # inside that row we have C modality embeddings. 
+        # this is channel pooling per time step!  
+
         # Reshape to (B, S, E) after pooling
         x = x.view(B, S, E)
 
-        # Apply positional encoding and layer normalization
+        # Apply positional encoding and layer normalization 
         x = self.positional_encoding(x) ## add positional encoding which injects time order! 
         x = self.layer_norm(x)
 
@@ -316,6 +325,7 @@ class DiagnosisFinetuneFullLSTMClassifier(nn.Module):
         mask_spatial = mask_spatial.to(dtype=torch.bool)
 
         # Apply spatial pooling
+        
         x = self.spatial_pooling(x, mask_spatial)
         x = x.view(B, S, E)
 
@@ -343,6 +353,64 @@ class DiagnosisFinetuneFullLSTMClassifier(nn.Module):
         
         return logits
 
+
+class AttentionLSTMEmbeddings(nn.Module):
+    def __init__(self, embed_dim, num_heads, num_layers, num_classes, pooling_head=4, dropout=0.1, max_seq_length=128):
+        super(AttentionLSTMEmbeddings, self).__init__()
+        self.spatial_pooling = AttentionPooling(embed_dim, num_heads=pooling_head, dropout=dropout)
+
+        if max_seq_length is None:
+            max_seq_length = 20000
+        self.positional_encoding = PositionalEncoding(max_seq_length, embed_dim)
+        self.layer_norm = nn.LayerNorm(embed_dim)
+
+        self.lstm = nn.LSTM(
+            input_size=embed_dim, 
+            hidden_size=embed_dim // 2, 
+            num_layers=num_layers, 
+            batch_first=True, 
+            bidirectional=True
+        )
+
+    def forward(self, x, mask):
+        B, C, S, E = x.shape
+        
+        # Rearrange for spatial pooling
+        x = rearrange(x, 'b c s e -> (b s) c e')
+
+        mask_spatial = mask[:, :, 0]
+        mask_spatial = mask_spatial.unsqueeze(1).expand(-1, S, -1)
+        mask_spatial = rearrange(mask_spatial, 'b t c -> (b t) c')
+
+        # Ensure the mask is boolean
+        mask_spatial = mask_spatial.to(dtype=torch.bool)
+
+        # Apply spatial pooling
+        
+        x = self.spatial_pooling(x, mask_spatial)
+        x = x.view(B, S, E)
+
+        # Rearrange mask for temporal pooling
+        mask_temporal = mask[:, 0, :]  # Use the mask along the temporal dimension
+
+        # Compute the lengths for packing based on the mask
+        # Since padding tokens are 1, invert the mask to count valid tokens
+        lengths = (mask_temporal == 0).sum(dim=1).cpu()
+
+        # Pack the sequence for LSTM
+        packed_x = rnn_utils.pack_padded_sequence(x, lengths, batch_first=True, enforce_sorted=False)
+
+        # Pass the packed sequence through the LSTM
+        packed_out, _ = self.lstm(packed_x)
+
+        # Unpack the sequence
+        x, _ = rnn_utils.pad_packed_sequence(packed_out, batch_first=True)
+
+        # Apply mean pooling only over valid lengths
+        x = torch.stack([x[i, :lengths[i]].mean(dim=0) for i in range(B)])
+
+        # return embeddings
+        return x
 
 class DiagnosisFinetuneFullLSTMCOXPHWithDemo(nn.Module):
     def __init__(self, embed_dim, num_heads, num_layers, num_classes, pooling_head=4, dropout=0.1, max_seq_length=128):
@@ -491,3 +559,47 @@ class DiagnosisFullSupervisedLSTMCOXPHWithDemoEmbed(nn.Module):
         return hazards
 
 
+
+class ClassificationTask(nn.Module):
+    def __init__(self, embed_dim, num_classes, dropout = 0.3):
+        super(ClassificationTask, self).__init__()
+        self.seq = nn.Sequential(
+            nn.LayerNorm(embed_dim), # normalize the embeddings from the attention LSTM
+            nn.Dropout(dropout), 
+            nn.Linear(embed_dim, num_classes) # final classification layer) 
+            )
+    def forward(self, x):
+        return self.seq(x)
+    
+class ClassificationTaskWithDems(nn.Module):
+    """
+    Classification head that takes both the embeddings from the attention LSTM and demographic features.
+        - The demographic features are embedded through a small MLP and then concatenated with the attention LSTM embeddings before the final classification layer.
+        - This allows the model to leverage both the learned representations from the sleep data and the demographic information for improved classification performance.
+    
+    Args:    
+        - embed_dim (int): The dimensionality of the embeddings from the attention LSTM.
+        - num_classes (int): The number of output classes for classification.
+        - dropout (float): Dropout rate for the demographic embedding MLP.  
+    Forward Pass:    
+        - x (Tensor): The embeddings from the attention LSTM of shape (batch_size, embed_dim).
+        - demo_features (Tensor): The demographic features of shape (batch_size, num_demo_features).
+        - The demographic features are passed through the demo_embedding MLP to get a demo embedding of shape (batch_size, embed_dim // 4).
+        - The demo embedding is concatenated with the attention LSTM embeddings to form a combined feature  vector of shape (batch_size, embed_dim + embed_dim // 4).
+        - The combined feature vector is passed through the final fully connected layer to get the class logits of shape (batch_size, num_classes).
+
+
+    """
+    def __init__(self, embed_dim, num_classes, dropout=0.3):
+        super(ClassificationTaskWithDems, self).__init__()
+        self.demo_embedding = nn.Sequential(
+            nn.Linear(2, embed_dim // 4),
+            nn.ReLU(),
+            nn.Dropout(dropout)
+        )
+        self.fc = nn.Linear(embed_dim + embed_dim // 4, num_classes)
+
+    def forward(self, x, demo_features):
+        demo_embed = self.demo_embedding(demo_features)
+        x = torch.cat([x, demo_embed], dim=1)
+        return self.fc(x)

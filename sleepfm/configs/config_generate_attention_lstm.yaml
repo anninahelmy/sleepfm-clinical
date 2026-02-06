@@ -1,0 +1,33 @@
+model_params:
+  embed_dim: 128
+  num_heads: 4
+  num_layers: 2
+  num_classes: 3
+  pooling_head: 4
+  dropout: 0.3
+  max_seq_length: 6480
+
+max_channels: 4
+chunk_size: 60
+seed: 20
+model: 'AttentionLSTMEmbeddings'
+
+dataset: 'dataset_sleepfm_sphyncs'
+
+# For SHHS specific finetuning
+split_path: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/data/dataset_sleepfm_sphyncs/dataset_split.json'
+labels_path: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/data/dataset_sleepfm_sphyncs/labels_diag.csv'
+embedding_dir: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/data/dataset_sleepfm_sphyncs/embeddings/'
+checkpoint_dir: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/sleepfm/checkpoints/model_diagnosis/'
+save_iter: 250
+eval_iter: 250
+log_interval: 10
+accumulation_steps: 16
+use_wandb: false
+
+# dataloader configs
+max_files: -1
+sampling_freq: 128
+
+modality_types: ["BAS", "RESP", "EKG", "EMG"]
+
