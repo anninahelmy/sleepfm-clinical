@@ -121,7 +121,8 @@ def finetune_classification(config_path):
         collate_fn=collate_fn,
         pin_memory=True,
     )
-    earlyStopping = EarlyStopping(patience = 5, checkpoint_path = config.get("checkpoint_path", "./checkpoints"), checkpoint_name = config.get("checkpoint_name", "best_model"), margin=0.01, save_checkpoints=False)
+    
+    earlyStopping = EarlyStopping(patience = 5, checkpoint_path = config.get("checkpoint_dir", "./checkpoints"), checkpoint_name = config.get("checkpoint_name", "best_model"), margin=0.01, save_checkpoints=config.get("save_checkpoints", False))
 
 
     for epoch in range(num_epochs):
