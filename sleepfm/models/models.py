@@ -564,10 +564,10 @@ class ClassificationTask(nn.Module):
     def __init__(self, embed_dim, num_classes, dropout = 0.3):
         super(ClassificationTask, self).__init__()
         self.seq = nn.Sequential(
-            nn.LayerNorm(embed_dim), # normalize the embeddings from the attention LSTM
-            nn.Dropout(dropout), 
             nn.Linear(embed_dim, num_classes) # final classification layer) 
             )
+        
+        
     def forward(self, x):
         return self.seq(x)
     

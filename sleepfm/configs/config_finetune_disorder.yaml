@@ -7,10 +7,11 @@ seed: 20
 model: 'ClassificationTask'
 dataset: 'dataset_sleepfm_sphyncs'
 
-batch_size: 16
+batch_size: 32
 epochs: 30
 lr: 0.001
 num_workers: 12
+weight_decay: 5.81e-05
 
 
 
@@ -18,7 +19,9 @@ num_workers: 12
 split_path: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/data/dataset_sleepfm_sphyncs/dataset_split_embeddings.json'
 labels_path: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/data/dataset_sleepfm_sphyncs/labels_diag.csv'
 checkpoint_dir: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/sleepfm/checkpoints/model_isphyncs_diagnosis/'
+save_checkpoints: true 
 data_dir: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/data/'
+save_path: '/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/data/dataset_sleepfm_sphyncs/disorder_prediction/'
 save_iter: 250
 eval_iter: 250
 log_interval: 10
