@@ -11,11 +11,11 @@ import os
 from datetime import datetime
 import sys
 sys.path.append("../")
-from utils import *
+from sleepfm.utils import *
 
-from models.models import SleepEventLSTMClassifier
-from models.dataset import SleepEventClassificationDataset as Dataset
-from models.dataset import sleep_event_finetune_full_collate_fn as collate_fn 
+from sleepfm.models.models import SleepEventLSTMClassifier
+from sleepfm.models.dataset import SleepEventClassificationDataset as Dataset
+from sleepfm.models.dataset import sleep_event_finetune_full_collate_fn as collate_fn 
 from tqdm import tqdm
 
 
@@ -59,11 +59,15 @@ def evaluate_sleep_staging(config_path, channel_groups_path, output_path, split,
     logger.info(f'Loading Data...')
 
     # Load checkpoint
-    checkpoint_path = os.path.join(output_path, "checkpoint.pth")
+    #checkpoint_path = os.path.join(output_path, "thapa-best.pth")
+    checkpoint_path = os.path.join(output_path, f"checkpoint.pth")
     if os.path.isfile(checkpoint_path):
         logger.info(f"Loading checkpoint '{checkpoint_path}'")
         checkpoint = torch.load(checkpoint_path)
-        model.load_state_dict(checkpoint)
+        # remove Data Parallel "module." prefix if it exists
+        state_dict = checkpoint['state_dict'] if 'state_dict' in checkpoint else checkpoint
+        state_dict = {k.replace("module.", ""): v for k, v in state_dict.items()}
+        model.load_state_dict(state_dict)
         logger.info("Checkpoint loaded successfully")
     else:
         logger.error(f"Checkpoint '{checkpoint_path}' not found")
@@ -98,10 +102,16 @@ def evaluate_sleep_staging(config_path, channel_groups_path, output_path, split,
     all_outputs = []
     all_masks = []
     all_paths = []
-
+    for i in range(len(test_dataset)):
+        try:
+            item = test_dataset[i]
+        except Exception as e:
+            print(f"Failed at index {i}: {test_dataset.hdf5_paths[i]}")
+            print(f"Error: {e}")
+            break
     count = 0
     with torch.no_grad():
-        for (x_data, y_data, padded_matrix, hdf5_path_list) in tqdm(test_loader, desc="Evaluating"):
+        for (x_data, y_data, padded_matrix, hdf5_path_list) in test_loader: 
             x_data, y_data, padded_matrix, hdf5_path_list = x_data.to(device), y_data.to(device), padded_matrix.to(device), list(hdf5_path_list)
             outputs, mask = model(x_data, padded_matrix)
             all_targets.append(y_data.cpu().numpy())

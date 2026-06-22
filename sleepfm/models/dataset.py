@@ -220,7 +220,7 @@ class SleepEventClassificationDataset(Dataset):
         self.max_channels = self.config["max_channels"]
         self.context = int(self.config["context"])
         self.channel_like = self.config["channel_like"]
-
+    
         data_path = config["data_path"]
 
         labels_path = self.config["labels_path"]

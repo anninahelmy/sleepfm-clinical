@@ -5,9 +5,9 @@ from loguru import logger
 import os
 import sys
 sys.path.append("../")
-from sleepfm.utils import *
-from sleepfm.models.dataset import SetTransformerDataset, collate_fn
-from sleepfm.models.models import SetTransformer
+from utils import *
+from models.dataset import SetTransformerDataset, collate_fn
+from models.models import SetTransformer
 import click
 import time
 import math
