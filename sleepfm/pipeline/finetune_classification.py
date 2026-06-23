@@ -64,7 +64,7 @@ def finetune_classification(config_path):
     # unweighted loss function 
     criterion = nn.CrossEntropyLoss()  
     batch_size = config.get("batch_size", 8)
-    num_workers = config.get("num_workers", 4)
+    num_workers = config.get("numx_workers", 4)
 
     if config['use_wandb']:
         current_timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')

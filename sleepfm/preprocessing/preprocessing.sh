@@ -1,6 +1,6 @@
 #!/bin/bash
 
-root_dir=/media/annina/Extreme_SSD2/SPHYNCS/Processed/electrophysiology/raw_cropped/
+root_dir=/media/annina/Extreme_SSD1/SPHYNCS/Processed/electrophysiology/raw_cropped/
 target_dir=/home/annina/Documents/iSPHYNCS_contrastive_RAW/sleepfm-clinical-iSPHYNCS/sleepfm-clinical/data/dataset_sleepfm_sphyncs
 
 num_threads=10
@@ -13,3 +13,5 @@ python3 preprocessing.py \
     --num_threads $num_threads \
     --num_files $num_files \
     --resample_rate $resample_rate
+
+    

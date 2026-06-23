@@ -227,7 +227,7 @@ def finetune_sleep_staging(config_path, channel_groups_path, checkpoint_path, sp
     for epoch in range(start_epoch, num_epochs):
         model.train()
         running_loss = 0.0
-        for i, (x_data, y_data, padded_matrix, hdf5_path_list) in enumerate(tqdm(train_loader, desc=f"Epoch {epoch + 1}/{num_epochs}")):
+        for i, (x_data, y_data, padded_matrix, hdf5_path_list) in enumerate(train_loader):
           
             # x data with shape (B, C, context window (60 == 5 minute window), embed_dimension)
             x_data, y_data, padded_matrix, hdf5_path_list = x_data.to(device), y_data.to(device), padded_matrix.to(device), list(hdf5_path_list)
@@ -267,7 +267,7 @@ def finetune_sleep_staging(config_path, channel_groups_path, checkpoint_path, sp
                 all_targets = []
                 all_outputs = []
                 with torch.no_grad():
-                    for (x_data, y_data, padded_matrix, hdf5_path_list) in tqdm(val_loader, desc=f"Validation Epoch {epoch + 1}/{num_epochs}"):
+                    for (x_data, y_data, padded_matrix, hdf5_path_list) in val_loader:
                         x_data, y_data, padded_matrix, hdf5_path_list = x_data.to(device), y_data.to(device), padded_matrix.to(device), list(hdf5_path_list)
                         outputs, mask = model(x_data, padded_matrix)
                         loss = masked_cross_entropy_loss(outputs, y_data, mask)
@@ -309,7 +309,7 @@ def finetune_sleep_staging(config_path, channel_groups_path, checkpoint_path, sp
         all_targets = []
         all_outputs = []
         with torch.no_grad():
-            for (x_data, y_data, padded_matrix, hdf5_path_list) in tqdm(val_loader, desc=f"Validation Epoch {epoch + 1}/{num_epochs}"):
+            for (x_data, y_data, padded_matrix, hdf5_path_list) in val_loader:
                 x_data, y_data, padded_matrix, hdf5_path_list = x_data.to(device), y_data.to(device), padded_matrix.to(device), list(hdf5_path_list)
                 outputs, mask = model(x_data, padded_matrix)
                 loss = masked_cross_entropy_loss(outputs, y_data, mask)
